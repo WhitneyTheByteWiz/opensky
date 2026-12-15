@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/icodehq/icode-dive/sidecar/internal/desktop"
@@ -160,11 +161,52 @@ func (b *Bridge) Execute(ctx context.Context, action desktop.Action) (desktop.Ac
 	return executeAction(ctx, action)
 }
 
-func (b *Bridge) WaitForChange(ctx context.Context, _ desktop.WaitRequest) (desktop.ChangeResult, error) {
+// WaitForChange polls captures of the requested window (the active window
+// when WindowID is empty) until the thumbnail diff reports a visible change
+// or the timeout elapses. The returned Frame is left nil: frame persistence
+// and IDs are owned by the store layer, not the bridge.
+func (b *Bridge) WaitForChange(ctx context.Context, req desktop.WaitRequest) (desktop.ChangeResult, error) {
 	if err := ctx.Err(); err != nil {
 		return desktop.ChangeResult{}, err
 	}
-	return desktop.ChangeResult{}, errors.New("desktop: wait_for_change is not implemented yet")
+
+	timeoutMs := req.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = 3000
+	}
+
+	baseline, err := b.Capture(ctx, desktop.CaptureRequest{WindowID: req.WindowID})
+	if err != nil {
+		return desktop.ChangeResult{}, err
+	}
+	baseThumb := desktop.ThumbnailFromImage(baseline.Image)
+	opts := desktop.DefaultDiffOptions()
+
+	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return desktop.ChangeResult{Changed: false}, nil
+		}
+		wait := 250 * time.Millisecond
+		if remaining < wait {
+			wait = remaining
+		}
+		select {
+		case <-ctx.Done():
+			return desktop.ChangeResult{}, ctx.Err()
+		case <-time.After(wait):
+		}
+
+		capture, err := b.Capture(ctx, desktop.CaptureRequest{WindowID: req.WindowID})
+		if err != nil {
+			return desktop.ChangeResult{}, err
+		}
+		diff := desktop.CompareThumbnails(baseThumb, desktop.ThumbnailFromImage(capture.Image), opts)
+		if diff.Changed {
+			return desktop.ChangeResult{Changed: true}, nil
+		}
+	}
 }
 
 type winRect struct {
